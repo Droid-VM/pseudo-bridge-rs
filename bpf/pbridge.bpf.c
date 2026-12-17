@@ -9,11 +9,13 @@
 static void *(*bpf_map_lookup_elem)(void *, const void *) = (void *)1;
 static long (*bpf_map_update_elem)(void *, const void *, const void *, __u64) = (void *)2;
 static long (*bpf_skb_store_bytes)(struct __sk_buff *, __u32, const void *, __u32, __u64) = (void *)9;
+static long (*bpf_l3_csum_replace)(struct __sk_buff *, __u32, __u64, __u64, __u64) = (void *)10;
 static long (*bpf_l4_csum_replace)(struct __sk_buff *, __u32, __u64, __u64, __u64) = (void *)11;
 static long (*bpf_clone_redirect)(struct __sk_buff *, __u32, __u64) = (void *)13;
 static long (*bpf_redirect)(__u32, __u64) = (void *)23;
 static long (*bpf_skb_load_bytes)(const void *, __u32, void *, __u32) = (void *)26;
 static __s64 (*bpf_csum_diff)(__be32 *, __u32, __be32 *, __u32, __wsum) = (void *)28;
+static long (*bpf_skb_change_tail)(struct __sk_buff *, __u32, __u64) = (void *)38;
 static long (*bpf_ringbuf_output)(void *, void *, __u64, __u64) = (void *)130;
 
 #define __uint(name, val) int (*name)[val]
@@ -45,6 +47,8 @@ struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 4096);
     __type(key, __u32); __type(value, __u8); } seen4 __attribute__((section(".maps"), used));
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192);
     __type(key, struct in6); __type(value, __u8); } seen6 __attribute__((section(".maps"), used));
+struct { __uint(type, BPF_MAP_TYPE_LRU_HASH); __uint(max_entries, 256);
+    __type(key, __u32); __type(value, struct mac); } dhcp_xid __attribute__((section(".maps"), used));
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 18); }
     events __attribute__((section(".maps"), used));
 
@@ -55,7 +59,10 @@ struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 18); }
 #define O_ETH_DST 0
 #define O_ETH_SRC 6
 #define O_ETHTYPE 12
+#define O_V4_IHL 14
+#define O_V4_TOTLEN 16
 #define O_V4_PROTO 23
+#define O_V4_CSUM 24
 #define O_V4_SRC 26
 #define O_V4_DST 30
 #define O_V6_NH 20
@@ -73,8 +80,14 @@ struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 18); }
 #define O_ARP_TPA 38
 #define O_UDP_SPORT 34
 #define O_UDP_DPORT 36
+#define O_UDP_LEN 38
 #define O_UDP_CSUM 40
+#define O_BOOTP_OP 42
+#define O_BOOTP_XID 46
 #define O_BOOTP_FLAGS 52
+#define O_BOOTP_CHADDR 70
+#define O_DHCP_COOKIE 278
+#define O_DHCP_OPTS 282
 
 static __always_inline struct cfg *getcfg(void) {
     __u32 k = 0;
@@ -116,6 +129,72 @@ static __always_inline int nd_rewrite(struct __sk_buff *skb, __u32 opt_off, __u8
     return 1;
 }
 
+// Rewrite BOOTP chaddr (even-aligned offset 70) and incrementally update UDP
+// csum while preserving CHECKSUM_PARTIAL and checksum-0 (BPF_F_MARK_MANGLED_0).
+static __always_inline void dhcp_rewrite_chaddr(struct __sk_buff *skb, const __u8 *old_mac, const __u8 *new_mac) {
+    __u8 old8[8] = {}, new8[8] = {};
+    for (int i = 0; i < 6; i++) { old8[i] = old_mac[i]; new8[i] = new_mac[i]; }
+    __s64 diff = bpf_csum_diff((__be32 *)old8, 8, (__be32 *)new8, 8, 0);
+    bpf_l4_csum_replace(skb, O_UDP_CSUM, 0, diff, BPF_F_MARK_MANGLED_0);
+    bpf_skb_store_bytes(skb, O_BOOTP_CHADDR, new_mac, 6, 0);
+}
+
+// Before rewriting BOOTP chaddr to HOSTMAC (needed for Android Wi-Fi APF to
+// pass DHCP replies and for strict APs), ensure DHCP Option 61 (Client-ID) is
+// present so the DHCP server still allocates a distinct lease per guest rather
+// than reusing the host's IP.
+static __always_inline void dhcp_ensure_client_id(struct __sk_buff *skb, const __u8 *guest_mac) {
+    __u8 cookie[4] = {};
+    if (bpf_skb_load_bytes(skb, O_DHCP_COOKIE, cookie, 4) < 0) return;
+    if (cookie[0] != 99 || cookie[1] != 130 || cookie[2] != 83 || cookie[3] != 99) return;
+    __u16 old_ulen = 0;
+    if (bpf_skb_load_bytes(skb, O_UDP_LEN, &old_ulen, 2) < 0) return;
+    __u32 udp_end = 34 + (__u32)hs(old_ulen);
+    __u32 off = O_DHCP_OPTS;
+    __u32 end_off = 0;
+    for (int i = 0; i < 48; i++) {
+        if (off >= udp_end || off > 1400) break;
+        __u8 opt = 0;
+        if (bpf_skb_load_bytes(skb, off, &opt, 1) < 0) break;
+        if (opt == 0) { off += 1; continue; }
+        if (opt == 255) { end_off = off; break; }
+        if (opt == 61) return; // client already sent Client-ID
+        __u8 olen = 0;
+        if (bpf_skb_load_bytes(skb, off + 1, &olen, 1) < 0) break;
+        off += 2 + (__u32)olen;
+    }
+    if (end_off < O_DHCP_OPTS || end_off > 1400) return;
+    __u32 even_off = end_off & ~1u;
+    __u32 need_len = even_off + 12;
+    if (need_len > udp_end) {
+        __u16 old_iplen = 0;
+        if (bpf_skb_load_bytes(skb, O_V4_TOTLEN, &old_iplen, 2) < 0) return;
+        if (need_len > skb->len && bpf_skb_change_tail(skb, need_len, 0) < 0) return;
+        __u16 new_iplen = hs((__u16)(need_len - 14));
+        __u16 new_ulen = hs((__u16)(need_len - 34));
+        bpf_l3_csum_replace(skb, O_V4_CSUM, old_iplen, new_iplen, 2);
+        bpf_skb_store_bytes(skb, O_V4_TOTLEN, &new_iplen, 2, 0);
+        bpf_l4_csum_replace(skb, O_UDP_CSUM, old_ulen, new_ulen, BPF_F_PSEUDO_HDR | BPF_F_MARK_MANGLED_0 | 2);
+        bpf_l4_csum_replace(skb, O_UDP_CSUM, old_ulen, new_ulen, BPF_F_MARK_MANGLED_0 | 2);
+        bpf_skb_store_bytes(skb, O_UDP_LEN, &new_ulen, 2, 0);
+    }
+    __u8 old12[12] = {}, new12[12] = {};
+    if (bpf_skb_load_bytes(skb, even_off, old12, 12) < 0) return;
+    for (int i = 0; i < 12; i++) new12[i] = old12[i];
+    if (end_off & 1u) {
+        new12[1] = 61; new12[2] = 7; new12[3] = 1;
+        for (int i = 0; i < 6; i++) new12[4 + i] = guest_mac[i];
+        new12[10] = 255;
+    } else {
+        new12[0] = 61; new12[1] = 7; new12[2] = 1;
+        for (int i = 0; i < 6; i++) new12[3 + i] = guest_mac[i];
+        new12[9] = 255;
+    }
+    __s64 diff = bpf_csum_diff((__be32 *)old12, 12, (__be32 *)new12, 12, 0);
+    bpf_l4_csum_replace(skb, O_UDP_CSUM, 0, diff, BPF_F_MARK_MANGLED_0);
+    bpf_skb_store_bytes(skb, even_off, new12, 12, 0);
+}
+
 // shared OUT logic. redirect_to: if nonzero, bpf_redirect there; else TC_ACT_OK.
 static __always_inline int out_common(struct __sk_buff *skb, int is_direct) {
     struct cfg *c = getcfg();
@@ -135,17 +214,28 @@ static __always_inline int out_common(struct __sk_buff *skb, int is_direct) {
     if (bpf_skb_load_bytes(skb, O_ETHTYPE, &proto, 2) < 0) return TERM;
 
     if (proto == hs(ETH_P_IP)) {
-        __u8 l4 = 0;
+        __u8 vihl = 0, l4 = 0;
+        bpf_skb_load_bytes(skb, O_V4_IHL, &vihl, 1);
         bpf_skb_load_bytes(skb, O_V4_PROTO, &l4, 1);
-        if (l4 == 17) {
+        if ((vihl & 0x0f) == 5 && l4 == 17) {
             __u16 sp = 0, dp = 0;
             bpf_skb_load_bytes(skb, O_UDP_SPORT, &sp, 2);
             bpf_skb_load_bytes(skb, O_UDP_DPORT, &dp, 2);
             if (sp == hs(68) && dp == hs(67)) {
-                __u8 bf[2] = {0x80, 0x00};
-                bpf_skb_store_bytes(skb, O_BOOTP_FLAGS, bf, 2, 0);
-                __u8 z[2] = {0, 0};
-                bpf_skb_store_bytes(skb, O_UDP_CSUM, z, 2, 0);
+                __u8 bootp[3] = {};
+                __u32 xid = 0;
+                __u8 chaddr[6] = {};
+                if (bpf_skb_load_bytes(skb, O_BOOTP_OP, bootp, 3) == 0 &&
+                    bootp[0] == 1 && bootp[1] == 1 && bootp[2] == 6 &&
+                    bpf_skb_load_bytes(skb, O_BOOTP_XID, &xid, 4) == 0 &&
+                    bpf_skb_load_bytes(skb, O_BOOTP_CHADDR, chaddr, 6) == 0 &&
+                    !mac_eq(chaddr, c->hostmac)) {
+                    struct mac gm = {};
+                    for (int i = 0; i < 6; i++) gm.a[i] = chaddr[i];
+                    bpf_map_update_elem(&dhcp_xid, &xid, &gm, 0);
+                    dhcp_ensure_client_id(skb, chaddr);
+                    dhcp_rewrite_chaddr(skb, chaddr, c->hostmac);
+                }
                 bpf_skb_store_bytes(skb, O_ETH_SRC, c->hostmac, 6, 0);
                 return TERM;
             }
@@ -240,6 +330,43 @@ static __always_inline int in_common(struct __sk_buff *skb, int is_direct) {
     __u32 fwd0 = c->fwd0_ifx;
     __u16 proto;
     if (bpf_skb_load_bytes(skb, O_ETHTYPE, &proto, 2) < 0) return TC_ACT_OK;
+
+    // Inbound DHCPv4 reply (BOOTREPLY, udp 67->68): restore guest chaddr and
+    // redirect to the guest bridge when xid matches an outbound guest request.
+    // Works for both unicast replies to HOSTMAC and broadcast replies passed by
+    // Android Wi-Fi APF (which requires chaddr == HOSTMAC).
+    if (proto == hs(ETH_P_IP) && (dst_is_host || skb->pkt_type == PACKET_BROADCAST)) {
+        __u8 vihl = 0, l4 = 0;
+        bpf_skb_load_bytes(skb, O_V4_IHL, &vihl, 1);
+        bpf_skb_load_bytes(skb, O_V4_PROTO, &l4, 1);
+        if ((vihl & 0x0f) == 5 && l4 == 17) {
+            __u16 sp = 0, dp = 0;
+            bpf_skb_load_bytes(skb, O_UDP_SPORT, &sp, 2);
+            bpf_skb_load_bytes(skb, O_UDP_DPORT, &dp, 2);
+            if (sp == hs(67) && dp == hs(68)) {
+                __u8 bootp[3] = {};
+                __u32 xid = 0;
+                __u8 chaddr[6] = {};
+                if (bpf_skb_load_bytes(skb, O_BOOTP_OP, bootp, 3) == 0 &&
+                    bootp[0] == 2 && bootp[1] == 1 && bootp[2] == 6 &&
+                    bpf_skb_load_bytes(skb, O_BOOTP_XID, &xid, 4) == 0 &&
+                    bpf_skb_load_bytes(skb, O_BOOTP_CHADDR, chaddr, 6) == 0) {
+                    struct mac *gm = bpf_map_lookup_elem(&dhcp_xid, &xid);
+                    if (gm) {
+                        if (!mac_eq(chaddr, gm->a))
+                            dhcp_rewrite_chaddr(skb, chaddr, gm->a);
+                        if (dst_is_host)
+                            bpf_skb_store_bytes(skb, O_ETH_DST, gm->a, 6, 0);
+                        return is_direct ? TC_ACT_OK : bpf_redirect(fwd0, 0);
+                    }
+                    if (dst_is_host && !mac_eq(chaddr, c->hostmac) && !(chaddr[0] & 1)) {
+                        bpf_skb_store_bytes(skb, O_ETH_DST, chaddr, 6, 0);
+                        return is_direct ? TC_ACT_OK : bpf_redirect(fwd0, 0);
+                    }
+                }
+            }
+        }
+    }
 
     // host accept
     if (proto == hs(ETH_P_IP) && dst_is_host) {

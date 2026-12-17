@@ -550,12 +550,9 @@ fn dhcp_rule(hostmac: Mac, term: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     // sport 68 dport 67 in one 4-byte cmp: [00,44,00,43]
     e.push(payload_load(NFT_PAYLOAD_TRANSPORT_HEADER, 0, 4, NFT_REG_1));
     e.push(cmp(NFT_REG_1, NFT_CMP_EQ, &[0x00, 0x44, 0x00, 0x43]));
-    // BOOTP flags |= 0x8000
+    // BOOTP flags |= 0x8000, incrementally updating UDP csum (preserves CHECKSUM_PARTIAL).
     e.push(immediate_data(NFT_REG_1, &0x8000u16.to_be_bytes()));
-    e.push(payload_set(NFT_PAYLOAD_TRANSPORT_HEADER, TH_BOOTP_FLAGS, 2, NFT_REG_1, None));
-    // udp csum = 0 (IPv4 optional). write literal 0, no csum fixup.
-    e.push(immediate_data(NFT_REG_1, &[0u8, 0u8]));
-    e.push(payload_set(NFT_PAYLOAD_TRANSPORT_HEADER, TH_UDP_CSUM, 2, NFT_REG_1, None));
+    e.push(payload_set(NFT_PAYLOAD_TRANSPORT_HEADER, TH_BOOTP_FLAGS, 2, NFT_REG_1, Some((TH_UDP_CSUM, 0))));
     e.extend(set_src_hostmac(hostmac));
     e.extend(term);
     e
