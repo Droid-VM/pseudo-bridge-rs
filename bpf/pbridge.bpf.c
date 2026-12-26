@@ -312,12 +312,18 @@ static __always_inline int out_common(struct __sk_buff *skb, int is_direct) {
 #undef TERM
 }
 
+// "Nothing (more) for this bridge": the next program on the uplink decides. TC_ACT_OK would end
+// the whole TCX chain, so of several pbridge instances on one uplink only the first would ever
+// see inbound frames (no DHCP and no unicast for the guests of the others), and programs of the
+// platform behind it (Android's clat and tethering offload, on clsact) would be skipped.
+#define NEXT TC_ACT_UNSPEC
+
 static __always_inline int in_common(struct __sk_buff *skb, int is_direct) {
     struct cfg *c = getcfg();
-    if (!c) return TC_ACT_OK;
+    if (!c) return NEXT;
     __u8 dst[6], src[6];
-    if (bpf_skb_load_bytes(skb, O_ETH_DST, dst, 6) < 0) return TC_ACT_OK;
-    if (bpf_skb_load_bytes(skb, O_ETH_SRC, src, 6) < 0) return TC_ACT_OK;
+    if (bpf_skb_load_bytes(skb, O_ETH_DST, dst, 6) < 0) return NEXT;
+    if (bpf_skb_load_bytes(skb, O_ETH_SRC, src, 6) < 0) return NEXT;
     // Reflected self-frame guard: a Wi-Fi AP echoes a STA's own transmissions back
     // down (broadcasts at the next DTIM, unicast-to-own-mac via hairpin), so frames
     // with src == HOSTMAC can and do arrive on up0 ingress. They are always copies of
@@ -329,7 +335,7 @@ static __always_inline int in_common(struct __sk_buff *skb, int is_direct) {
     int dst_is_host = mac_eq(dst, c->hostmac);
     __u32 fwd0 = c->fwd0_ifx;
     __u16 proto;
-    if (bpf_skb_load_bytes(skb, O_ETHTYPE, &proto, 2) < 0) return TC_ACT_OK;
+    if (bpf_skb_load_bytes(skb, O_ETHTYPE, &proto, 2) < 0) return NEXT;
 
     // Inbound DHCPv4 reply (BOOTREPLY, udp 67->68): restore guest chaddr and
     // redirect to the guest bridge when xid matches an outbound guest request.
@@ -371,21 +377,21 @@ static __always_inline int in_common(struct __sk_buff *skb, int is_direct) {
     // host accept
     if (proto == hs(ETH_P_IP) && dst_is_host) {
         __u32 ip; bpf_skb_load_bytes(skb, O_V4_DST, &ip, 4);
-        if (bpf_map_lookup_elem(&host4, &ip)) return TC_ACT_OK;
+        if (bpf_map_lookup_elem(&host4, &ip)) return NEXT;
     }
     if (proto == hs(ETH_P_ARP)) {
         __u32 tpa; bpf_skb_load_bytes(skb, O_ARP_TPA, &tpa, 4);
-        if (bpf_map_lookup_elem(&host4, &tpa)) return TC_ACT_OK;
+        if (bpf_map_lookup_elem(&host4, &tpa)) return NEXT;
     }
     if (proto == hs(ETH_P_IPV6) && dst_is_host) {
         struct in6 ip; bpf_skb_load_bytes(skb, O_V6_DST, &ip, 16);
-        if (bpf_map_lookup_elem(&host6, &ip)) return TC_ACT_OK;
+        if (bpf_map_lookup_elem(&host6, &ip)) return NEXT;
     }
     // bcast/mcast -> dup to guest side (fwd mode only; direct lets bridge flood)
     if (!is_direct) {
         if (skb->pkt_type == PACKET_BROADCAST || skb->pkt_type == PACKET_MULTICAST) {
             bpf_clone_redirect(skb, fwd0, 0);
-            return TC_ACT_OK;
+            return NEXT;
         }
     }
     // demux
@@ -414,7 +420,7 @@ static __always_inline int in_common(struct __sk_buff *skb, int is_direct) {
             return is_direct ? TC_ACT_OK : bpf_redirect(fwd0, 0);
         }
     }
-    return TC_ACT_OK;
+    return NEXT;
 }
 
 __attribute__((section("classifier/fwd_out"), used))
@@ -429,9 +435,9 @@ int direct_in(struct __sk_buff *skb) { return in_common(skb, 1); }
 __attribute__((section("classifier/egress_guard"), used))
 int egress_guard(struct __sk_buff *skb) {
     struct cfg *c = getcfg();
-    if (!c) return TC_ACT_OK;
+    if (!c) return NEXT;
     __u8 src[6];
-    if (bpf_skb_load_bytes(skb, O_ETH_SRC, src, 6) < 0) return TC_ACT_OK;
+    if (bpf_skb_load_bytes(skb, O_ETH_SRC, src, 6) < 0) return NEXT;
     if (!mac_eq(src, c->hostmac)) bpf_skb_store_bytes(skb, O_ETH_SRC, c->hostmac, 6, 0);
 
     // Discovery dup: a host-originated ARP-request / NS for an unknown target is cloned to
@@ -452,9 +458,9 @@ int egress_guard(struct __sk_buff *skb) {
     // solicited-node multicast (NS) solicitations are cloned — a unicast NUD probe cannot
     // discover a silent guest, and the kernel falls back to multicast resolution anyway.
     __u16 proto;
-    if (bpf_skb_load_bytes(skb, O_ETHTYPE, &proto, 2) < 0) return TC_ACT_OK;
+    if (bpf_skb_load_bytes(skb, O_ETHTYPE, &proto, 2) < 0) return NEXT;
     __u8 dst[6];
-    if (bpf_skb_load_bytes(skb, O_ETH_DST, dst, 6) < 0) return TC_ACT_OK;
+    if (bpf_skb_load_bytes(skb, O_ETH_DST, dst, 6) < 0) return NEXT;
     if (proto == hs(ETH_P_ARP)) {
         __u8 bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
         __u16 op = 0;
@@ -509,7 +515,7 @@ int egress_guard(struct __sk_buff *skb) {
             }
         }
     }
-    return TC_ACT_OK;
+    return NEXT;
 }
 
 char _license[] __attribute__((section("license"), used)) = "GPL";

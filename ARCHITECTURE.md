@@ -234,6 +234,7 @@ ebpf 速記:`store(off,v)`=`bpf_skb_store_bytes`、`redirect(d)`=`bpf_redirect(d
 - **egress_guard(no-leak 兜底,defense-in-depth)**:up0 egress 一條 `ether saddr != HOSTMAC → counter + set HOSTMAC`(非終結正規化;沿用老 ruleset `pbridge-fwd.nft` 的語意)。所有正常路徑都已 inline 正規化 src,此 guard 只攔實作 bug:正常流量不命中,counter > 0 = 有路徑漏了正規化但被接住(供案例 13/14 驗證)。
   - **nft**:獨立 egress base chain,priority 排在 OUT 之後;`accept` 是 `NF_ACCEPT`,只終結**本** base chain,guard chain 仍會跑 → 兩 mode 都掛(nft 需 kernel ≥ 5.16)。
   - **ebpf(實作修訂)**:TCX 下 `TC_ACT_OK == TCX_PASS` **會終結整條 program chain**(不是只結束本 prog),故 OUT 之後接不到 guard。⇒ ebpf 的 egress_guard **只在 fwd mode 掛**(up0 egress 上單獨一支,攔 `redirect(up0)` 過來的副本);**direct mode 不另掛**——`direct_out` 本身就在 up0 egress,且**每條終結路徑都 inline `store(eth.src,HOSTMAC)`**,等同把 guard 做進去了(case 14「學表故障也不洩漏」對 ebpf 天然成立:inline set 與 ringbuf learn 解耦,learn 掛了 src 照樣正規化)。
+  - **up0 上沒有命中的封包回 `TC_ACT_UNSPEC`(= `TCX_NEXT`),不回 `TC_ACT_OK`**:同一個 up0 可以同時有多個 pbridge(每個 guest bridge 一個),各掛一組 `fwd_in`/`egress_guard`。回 `TC_ACT_OK` 會讓第一個 instance 終結整條 chain,後面的 bridge 收不到任何 inbound(DHCP 回覆、單播都沒有),也會跳過平台自己掛在 clsact 的程式(Android 的 clat、tethering offload)。只有「確定屬於自己的 guest」(`bpf_redirect`)和反射回來的自身封包(`TC_ACT_SHOT`)才終結。
   - userspace 補發包 src==HOSTMAC 不命中 → 不迴圈。
 
 - **silent-VM discovery dup(僅 fwd,掛在 up0 egress = ebpf egress_guard / nft guard chain,排在正規化之後)**:解決「VM 靜默配 IP(static、沒 DHCP/DAD/gratuitous)→ 沒 entry、沒 /32·/128 vmroute → host 連 VM 時在 up0 的連線 prefix 上解析 → ARP/NS 送去 gateway 而非 VM → 連不上」。
