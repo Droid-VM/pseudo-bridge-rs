@@ -337,6 +337,19 @@ static __always_inline int in_common(struct __sk_buff *skb, int is_direct) {
     __u16 proto;
     if (bpf_skb_load_bytes(skb, O_ETHTYPE, &proto, 2) < 0) return NEXT;
 
+    // AP Proxy-ARP guard: a Wi-Fi AP (e.g. Wi-Fi 7 / 802.11v Proxy ARP) can answer
+    // a guest's RFC 5227 ACD probe on behalf of a DHCP lease whose chaddr was rewritten
+    // to HOSTMAC, sending an ARP reply with eth.src = AP_MAC and ARP.SHA = HOSTMAC.
+    // Because eth.src != HOSTMAC it bypasses the reflected self-frame guard above; if
+    // cloned or demuxed into the guest bridge, Windows sees SHA != guest_mac and marks
+    // its own lease Duplicate (falling back to 169.254.x.x). No external host legitimately
+    // owns HOSTMAC, so drop any inbound ARP whose SHA == HOSTMAC.
+    if (proto == hs(ETH_P_ARP)) {
+        __u8 sha[6];
+        if (bpf_skb_load_bytes(skb, O_ARP_SHA, sha, 6) == 0 && mac_eq(sha, c->hostmac))
+            return TC_ACT_SHOT;
+    }
+
     // Inbound DHCPv4 reply (BOOTREPLY, udp 67->68): restore guest chaddr and
     // redirect to the guest bridge when xid matches an outbound guest request.
     // Works for both unicast replies to HOSTMAC and broadcast replies passed by

@@ -179,6 +179,49 @@ def reflected_garp_no_poison(c: Ctx):
     expect(ping_all("vm1", HOST4), "vm1 -> host at 100% right after the echoed GARP")
 
 
+_SEND_PROXY_ARP_PY = r'''
+import socket, struct, sys
+iface, ipstr, hostmac_s, apmac_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+hostmac = bytes(int(x, 16) for x in hostmac_s.split(":"))
+apmac = bytes(int(x, 16) for x in apmac_s.split(":"))
+ip = socket.inet_aton(ipstr)
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind((iface, 0))
+# Broadcast AP Proxy-ARP reply (eth.src = AP_MAC != HOSTMAC, ARP.SHA = HOSTMAC, tpa = 0.0.0.0)
+arp_bcast = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) + hostmac + ip + b"\x00" * 6 + b"\x00" * 4
+s.send(b"\xff" * 6 + apmac + struct.pack("!H", 0x0806) + arp_bcast)
+# Unicast AP Proxy-ARP reply (eth.dst = HOSTMAC, eth.src = AP_MAC, ARP.SHA = HOSTMAC, tpa = ip)
+arp_uni = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) + hostmac + ip + hostmac + ip
+s.send(hostmac + apmac + struct.pack("!H", 0x0806) + arp_uni)
+'''
+
+
+@case(desc="AP Proxy-ARP reply (eth.src=AP_MAC, ARP.SHA=HOSTMAC) is dropped before reaching guests")
+def ap_proxy_arp_dropped(c: Ctx):
+    # Wi-Fi 7 / 802.11v APs with Proxy ARP answer a guest's RFC 5227 ACD probe for a
+    # DHCP lease whose chaddr was rewritten to HOSTMAC by sending an ARP reply with
+    # eth.src = AP_MAC and ARP.SHA = HOSTMAC. Because eth.src != HOSTMAC, it bypasses
+    # the reflected-self-frame guard; if forwarded to the guest bridge, Windows sees
+    # SHA != guest_mac and marks its own lease Duplicate (falling back to 169.254.x.x).
+    hostmac = c.topo.mac_of("phone", "up0").lower()
+    apmac = c.topo.mac_of("gw", "wanbr").lower()
+    expect_ping("phone", VM1_4, "host -> vm1 up before proxy-ARP injection")
+    Path("/tmp/send_proxy_arp.py").write_text(_SEND_PROXY_ARP_PY)
+    cap = subprocess.Popen(
+        ["ip", "netns", "exec", "vm1", "timeout", "3", "tcpdump", "-l", "-n", "-e",
+         "-i", "eth0", "arp"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    time.sleep(0.4)
+    for _ in range(3):
+        r = sh("python3", "/tmp/send_proxy_arp.py", "wanbr", VM1_4, hostmac, apmac, ns="gw")
+        expect(r.returncode == 0, f"proxy-arp injector errored: {r.stderr.strip()}")
+        time.sleep(0.2)
+    out, _ = cap.communicate()
+    expect(f"is-at {hostmac}" not in out.lower(),
+           f"AP Proxy-ARP reply with SHA=HOSTMAC leaked into guest bridge:\n{out}")
+    expect(ping_all("phone", VM1_4), "host -> vm1 stays up after proxy-ARP injection")
+
+
 # ---------------------------------------------------------------- silent VM / DHCP
 
 # Raw-socket helper (run inside the guest netns): fire one RFC 5227 ACD probe and report
