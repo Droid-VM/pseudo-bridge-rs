@@ -45,6 +45,7 @@ const V4_DADDR: u32 = 16;
 const V6_SADDR: u32 = 8;
 const V6_DADDR: u32 = 24;
 const ARP_OP: u32 = 6;
+const ARP_SHA: u32 = 8;
 const ARP_SPA: u32 = 14;
 const ARP_THA: u32 = 18;
 const ARP_TPA: u32 = 24;
@@ -697,6 +698,14 @@ fn in_demux_arp(hostmac: Mac, term: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     r
 }
 
+fn drop_arp_sha(hostmac: Mac) -> Vec<Vec<u8>> {
+    let mut r = eth_gate(ETH_ARP);
+    r.push(payload_load(NFT_PAYLOAD_NETWORK_HEADER, ARP_SHA, 6, NFT_REG_1));
+    r.push(cmp(NFT_REG_1, NFT_CMP_EQ, hostmac.bytes()));
+    r.push(verdict(NF_DROP, None));
+    r
+}
+
 fn in_rules_fwd(hostmac: Mac, fwd0: u32) -> Vec<Vec<Vec<u8>>> {
     // Reflected self-frame guard FIRST: a Wi-Fi AP echoes the STA's own transmissions
     // back down (broadcasts at the next DTIM, unicast-to-own-mac via hairpin). Anything
@@ -704,7 +713,9 @@ fn in_rules_fwd(hostmac: Mac, fwd0: u32) -> Vec<Vec<Vec<u8>>> {
     // re-inject it into the guest bridge (a reflected keepalive GARP then repoints the
     // host's own neighbour entry for a guest to HOSTMAC → host->guest black-hole), and
     // the demux would hand hairpinned replies back to guests. Drop them outright.
-    let mut rules = vec![drop_src(hostmac)];
+    // Also drop inbound ARP with SHA == HOSTMAC (AP Proxy-ARP replying with eth.src =
+    // AP_MAC on behalf of our STA MAC, which otherwise triggers guest ACD Duplicate).
+    let mut rules = vec![drop_src(hostmac), drop_arp_sha(hostmac)];
     rules.extend(in_host_rules(hostmac));
     // bcast/mcast dup
     rules.push({
@@ -730,9 +741,9 @@ fn in_rules_fwd(hostmac: Mac, fwd0: u32) -> Vec<Vec<Vec<u8>>> {
 }
 
 fn in_rules_direct(hostmac: Mac) -> Vec<Vec<Vec<u8>>> {
-    // same reflected self-frame guard as fwd (see in_rules_fwd) — in direct mode the
-    // echoed copy would otherwise be flooded by the kernel bridge into the guest ports.
-    let mut rules = vec![drop_src(hostmac)];
+    // same reflected self-frame & AP Proxy-ARP guards as fwd (see in_rules_fwd) — in
+    // direct mode the echoed/proxied copy would otherwise be flooded into guest ports.
+    let mut rules = vec![drop_src(hostmac), drop_arp_sha(hostmac)];
     rules.extend(in_host_rules(hostmac));
     rules.push(in_demux_ip(Family::V4, hostmac, term_accept()));
     rules.push(in_demux_ip(Family::V6, hostmac, term_accept()));
